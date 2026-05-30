@@ -465,3 +465,52 @@ patient.created_at trải:
 
 ### BẮT ĐẦU PHIÊN SAU LÀM GÌ
 Đọc CLAUDE.md §1 → context/CURRENT_PROGRESS.md (block này) → context/SYSTEM_STATE_ACTUAL.md. Báo 3-5 dòng. Hỏi user việc tiếp.
+
+
+## === PHIÊN 30/5 — Dashboard: 1-tài-khoản-chọn-vai-trò + xác nhận lịch + drawer chi tiết BN ===
+> Worktree `claude/nice-merkle-e2a919`. Chỉ sửa `src/dashboard/` + thêm migration RLS. Verify: tsc + eslint + `next build` đều PASS. **Commit local, CHƯA push.**
+
+### YÊU CẦU USER (4 việc) + QUYẾT ĐỊNH (chốt qua hỏi)
+1. **Deploy web chỉ cần 1 tài khoản gốc → chọn vai trò → xem theo vai trò.** Chốt: trang `/select-role` sau login + nút "Đổi vai trò" ở sidebar (đổi bất cứ lúc nào).
+2. **Lịch hẹn trông "lạ" → giải thích + đồng bộ ngày giờ.** Chốt: thêm **bộ lọc ngày** (data là bản chụp lịch sử nên "hôm nay" thường rỗng → đó là lý do, KHÔNG phải bug).
+3. **Nút xác nhận lịch hẹn cho Lễ tân.**
+4. **Drawer chi tiết BN** trượt bên cạnh khi click (lịch sử khám, XN, đơn thuốc, dịch vụ, CSKH, hồ sơ y tế/thai sản).
+
+### GIẢI THÍCH "TẠI SAO LỊCH HẸN VẬY" (truy từ code — trả lời user)
+- Trang Lịch hẹn cũ CHỈ lọc HÔM NAY → 9.170 lịch phần lớn lịch sử không hiện; data mới nhất ~17/5 nên 30/5 gần như rỗng.
+- ~8.151/9.170 = NO_SHOW lịch sử (Notion "Không đến"). Bản ghi thật, không phải bug.
+- `slot_start` lấy từ CSV "Ngày giờ hẹn" → `parse_datetime_vn` (+07:00). Trống/sai → bị skip, không vào DB.
+- `doctor_id` NULL khi 1 BS trùng giờ (exclusion constraint `appointment_no_doctor_overlap`; PK overbook thật) → cột Bác sĩ "—".
+- `created_at` đã đúng từ commit `e1cf9fc` (Notion Created time + gắn +07:00). **Ngày giờ data ĐÃ CHUẨN** — việc còn lại chỉ là **chạy lại `sync_to_supabase.py` trên máy có `.env`/DATABASE_URL** (worktree này không có `.env`).
+
+### KIẾN TRÚC PHÂN QUYỀN MỚI (carry-over — QUAN TRỌNG)
+- **Tách 2 module**: `lib/role-defs.ts` (THUẦN, không import server — dùng được cả ở `proxy.ts`/edge) + `lib/role.ts` (server-only: cookie + DB lookup). Lý do: proxy chạy runtime riêng, không import được `cookies()`/`getSupabaseServer()`.
+- **Active role = cookie `cai_role`** (set qua `POST /api/role`), fallback `staff.primary_department` (giữ tương thích login-theo-nhân-viên cũ), fallback null → `/select-role`.
+- **Doctor role + tài khoản gốc**: cookie `cai_acting_staff` = staff.id BS đang "đóng vai" → "Lịch của tôi" (scope=me) lọc theo BS đó. RolePicker cho chọn BS khi bấm thẻ Bác sĩ.
+- **XOÁ `lib/current-staff.ts`** (thay bằng `role.ts`/`role-defs.ts`). 7 consumer (layout/home/appointments×2/settings/new-user/reports) đã chuyển sang `getActiveRole()`/`getActiveContext()`/`isAdminRole(role)`.
+- `proxy.ts` post-login: cookie vai trò → landing; chưa có → query staff dept; không có → `/select-role`.
+
+### XÁC NHẬN LỊCH (B)
+- `POST /api/appointments` `{id, action: confirm|checkin|cancel}`. Gate: authenticated + `canManageAppointments(activeRole)` (Lễ tân/CSKH/Quản lý; BS read-only). Validate transition theo status hiện tại. **Dùng service-role** (RLS appointment chỉ cho SELECT authenticated — write phải server-mediated). Thiếu `SUPABASE_SERVICE_ROLE_KEY` → 503 báo rõ.
+- `AppointmentActions.tsx` (client) inline trong list (cột "Thao tác", chỉ hiện khi `canManage`). Realtime `appointment` tự refresh sau đổi.
+
+### DRAWER CHI TIẾT BN (C)
+- `GET /api/patients/[id]` gom 9 nguồn (patient + medical_profile + pregnancy + appointment + visit/clinical + lab + prescription + service_log + cskh_action) qua authenticated client (RLS), **KHÔNG select CCCD**. Trả `warnings[]` cho lỗi sub-query.
+- `PatientsList` (server query) → `PatientsTable` (client: search GET + bảng + chọn dòng) → `PatientDrawer` (client: slide-over, 7 tab, fetch on-demand). Parent `key={selectedId}` để remount sạch mỗi BN.
+- Lint React 19 `set-state-in-effect`: animation dùng `requestAnimationFrame`, fetch set state trong callback async, init `loading=true` (reset qua key remount). KHÔNG setState đồng bộ trong effect body.
+
+### RLS — 6 cặp migration MỚI (032-037, CHƯA APPLY)
+- Bật RLS + SELECT-authenticated cho `patient_medical_profile`, `pregnancy`, `ultrasound_record`, `prescription`, `service_log`, `cskh_action` (mirror 020-024). Đóng lỗ anon đọc PII (các bảng này đang RLS-OFF). Drawer chạy được CẢ trước lẫn sau khi apply (RLS-off → authenticated đọc; RLS-on+policy → authenticated đọc). **Operator cần apply trên Supabase.**
+
+### VIỆC OPERATOR PHẢI LÀM ĐỂ CHẠY THẬT (ngoài tầm dev trong worktree)
+1. Có `.env` (dashboard: `NEXT_PUBLIC_SUPABASE_URL` + `ANON_KEY` + `SUPABASE_SERVICE_ROLE_KEY`; backend: `DATABASE_URL`).
+2. Chạy lại `poetry run python scripts/data_import/sync_to_supabase.py` (timestamp đã fix) để data ngày-giờ chuẩn vào Supabase.
+3. Apply 6 migration RLS 032-037.
+4. Tạo 1 Supabase Auth user "gốc" → login → `/select-role` chọn vai trò. (Không cần link staff cho tài khoản gốc.)
+
+### TRẠNG THÁI
+- tsc + eslint + `next build` PASS (18 route compile, gồm `/select-role`, `/api/role`, `/api/appointments`, `/api/patients/[id]`).
+- Chưa runtime-verify (worktree không có Supabase env/DATABASE_URL). Cần test thật trên Mac Mini.
+
+### BẮT ĐẦU PHIÊN SAU LÀM GÌ
+Đọc CLAUDE.md §1 → block này. Việc tiếp khả dĩ: (a) runtime-verify trên Mac Mini sau khi cắm env; (b) enrich trang `/patients/[id]` đầy đủ cho khớp drawer; (c) báo cáo no-show/doanh thu ở `/reports`.

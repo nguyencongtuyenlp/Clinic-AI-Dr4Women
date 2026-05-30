@@ -9,10 +9,8 @@
 
 import StatCard from "../StatCard";
 import { getSupabaseServer } from "../../../lib/supabase-server";
-import {
-  getCurrentStaff,
-  isDoctorRole,
-} from "../../../lib/current-staff";
+import { getActiveContext } from "../../../lib/role";
+import { isDoctorRole } from "../../../lib/role-defs";
 
 export const dynamic = "force-dynamic";
 
@@ -28,7 +26,7 @@ interface StatTriple {
 
 async function buildStats(): Promise<StatTriple> {
   const supabase = await getSupabaseServer();
-  const staff = await getCurrentStaff();
+  const { role, staff } = await getActiveContext();
 
   const now = new Date();
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -38,7 +36,7 @@ async function buildStats(): Promise<StatTriple> {
   const dayEnd = endOfDay.toISOString();
 
   // ----- DOCTOR view: "lịch của tôi + BN khám hôm nay + task pending" -----
-  if (isDoctorRole(staff) && staff) {
+  if (isDoctorRole(role) && staff) {
     const [appt, visit, task] = await Promise.all([
       supabase
         .from("appointment")
@@ -71,7 +69,7 @@ async function buildStats(): Promise<StatTriple> {
   }
 
   // ----- CSKH view: "task queue + BN mới hôm nay + lịch chờ confirm" -----
-  if (staff?.primary_department === "CSKH") {
+  if (role === "CSKH") {
     const [task, newPatient, pendingAppt] = await Promise.all([
       supabase
         .from("staff_task")
@@ -90,7 +88,7 @@ async function buildStats(): Promise<StatTriple> {
         .lt("slot_start", dayEnd),
     ]);
     return {
-      title: `Chào ${staff.short_name ?? staff.full_name}`,
+      title: `Chào ${staff?.short_name ?? staff?.full_name ?? "CSKH"}`,
       subtitle: "Hôm nay",
       cards: [
         { label: "Việc đang chờ làm", value: task.count ?? 0 },

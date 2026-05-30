@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 
-// Root entry redirects to the dashboard. Middleware will further redirect
-// to /login if the visitor isn't authenticated.
+// Root entry → home. proxy.ts sends unauthenticated visitors to /login;
+// the dashboard layout sends accounts with no role chosen to /select-role.
 export default function Home() {
-  redirect("/work-sessions");
+  redirect("/home");
 }

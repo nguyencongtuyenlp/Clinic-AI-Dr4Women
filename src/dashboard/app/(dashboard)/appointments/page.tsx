@@ -1,14 +1,17 @@
-// Appointments dashboard: two tabs switched via ?tab=pending|confirmed.
-// Read-only. CCCD KHÔNG hiển thị (bảo mật D-identity).
-// PER-DOCTOR SCOPE: ?scope=me filters to the logged-in doctor's
-// appointments when applicable; falls back to "all" otherwise.
+// Appointments dashboard: two tabs (pending/confirmed) + a DATE filter so
+// any day can be browsed (the clinic data is a historical snapshot, so
+// "today" is often empty). Lễ tân / CSKH / Quản lý get inline confirm +
+// cancel buttons; doctors can scope to "Lịch của tôi".
+// SECURITY: national_id_number (CCCD) is never selected (D-identity).
 
 import Link from "next/link";
 import AppointmentsList from "./AppointmentsList";
 import AppointmentsRealtime from "./AppointmentsRealtime";
+import AppointmentDateNav from "./AppointmentDateNav";
 import StatCard from "../StatCard";
 import { getSupabaseServer } from "../../../lib/supabase-server";
-import { getCurrentStaff, isDoctorRole } from "../../../lib/current-staff";
+import { getActiveContext } from "../../../lib/role";
+import { isDoctorRole, canManageAppointments } from "../../../lib/role-defs";
 
 export const dynamic = "force-dynamic";
 
@@ -20,30 +23,55 @@ const TABS = [
 const ACTIVE_STATUSES = ["SCHEDULED", "CONFIRMED", "CHECKED_IN"];
 const CONFIRMED_STATUSES = ["CONFIRMED", "CHECKED_IN"];
 
+// ``YYYY-MM-DD`` for a Date in LOCAL time (matches the day boundaries below).
+function toDateKey(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+// Parse a ``YYYY-MM-DD`` filter into a local-midnight Date; fall back to today.
+function parseDateKey(raw: string | undefined): Date {
+  if (raw) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+    if (m) {
+      const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
 export default async function AppointmentsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ tab?: string; scope?: string }>;
+  searchParams: Promise<{ tab?: string; scope?: string; date?: string }>;
 }) {
-  const { tab: rawTab, scope: rawScope } = await searchParams;
+  const { tab: rawTab, scope: rawScope, date: rawDate } = await searchParams;
   const tab = rawTab === "confirmed" ? "confirmed" : "pending";
 
-  const staff = await getCurrentStaff();
-  const canSwitchScope = isDoctorRole(staff);
+  const { role, staff } = await getActiveContext();
+  const canSwitchScope = isDoctorRole(role);
   const scope = canSwitchScope && rawScope === "me" ? "me" : "all";
+  const canManage = canManageAppointments(role);
 
-  const supabase = await getSupabaseServer();
-  const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const selectedDate = parseDateKey(rawDate);
+  const dateKey = toDateKey(selectedDate);
+  const startOfDay = selectedDate;
   const endOfDay = new Date(startOfDay);
   endOfDay.setDate(endOfDay.getDate() + 1);
   const dayStart = startOfDay.toISOString();
   const dayEnd = endOfDay.toISOString();
+  const isToday = dateKey === toDateKey(new Date());
 
-  // Count-only queries (head: true), all scoped to today's slot_start.
-  // When scope === "me" we apply ``doctor_id = staff.id`` to each.
-  const applyScope = <T extends { eq: (col: string, val: string) => T }>(q: T): T =>
-    scope === "me" && staff ? q.eq("doctor_id", staff.id) : q;
+  const supabase = await getSupabaseServer();
+
+  // Count-only queries (head: true), scoped to the selected day.
+  const applyScope = <T extends { eq: (col: string, val: string) => T }>(
+    q: T,
+  ): T => (scope === "me" && staff ? q.eq("doctor_id", staff.id) : q);
 
   const [todayRes, pendingRes, confirmedRes] = await Promise.all([
     applyScope(
@@ -72,21 +100,33 @@ export default async function AppointmentsPage({
     ),
   ]);
 
-  const tabHref = (key: string): string =>
-    `/appointments?tab=${key}${scope === "me" ? "&scope=me" : ""}`;
-  const scopeHref = (s: "all" | "me"): string =>
-    `/appointments?tab=${tab}${s === "me" ? "&scope=me" : ""}`;
+  const qs = (over: {
+    tab?: string;
+    date?: string;
+    scope?: "all" | "me";
+  }): string => {
+    const params = new URLSearchParams();
+    params.set("tab", over.tab ?? tab);
+    params.set("date", over.date ?? dateKey);
+    const s = over.scope ?? scope;
+    if (s === "me") params.set("scope", "me");
+    return `/appointments?${params.toString()}`;
+  };
 
   return (
     <div className="space-y-4">
-      <header className="flex items-start justify-between gap-3">
+      <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-[#171717]">
-            Lịch hẹn{scope === "me" && staff ? ` của ${staff.short_name ?? staff.full_name}` : ""}
+            Lịch hẹn
+            {scope === "me" && staff
+              ? ` của ${staff.short_name ?? staff.full_name}`
+              : ""}
           </h1>
           <div className="flex items-center gap-3">
             <p className="text-sm text-[#888888]">
-              Lịch hẹn hôm nay. Read-only.
+              {isToday ? "Hôm nay" : `Ngày ${dateKey}`}
+              {canManage ? " · xác nhận / huỷ lịch trực tiếp" : " · chỉ xem"}
             </p>
             <AppointmentsRealtime />
           </div>
@@ -94,7 +134,7 @@ export default async function AppointmentsPage({
         {canSwitchScope && (
           <div className="flex gap-1" role="group" aria-label="Phạm vi lịch">
             <Link
-              href={scopeHref("all")}
+              href={qs({ scope: "all" })}
               className={
                 scope === "all"
                   ? "rounded-md bg-[#171717] px-3.5 py-1.5 text-xs font-medium text-white"
@@ -104,7 +144,7 @@ export default async function AppointmentsPage({
               Tất cả
             </Link>
             <Link
-              href={scopeHref("me")}
+              href={qs({ scope: "me" })}
               className={
                 scope === "me"
                   ? "rounded-md bg-[#171717] px-3.5 py-1.5 text-xs font-medium text-white"
@@ -117,8 +157,10 @@ export default async function AppointmentsPage({
         )}
       </header>
 
+      <AppointmentDateNav dateKey={dateKey} tab={tab} scope={scope} />
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <StatCard label="Lịch hẹn hôm nay" value={todayRes.count ?? 0} />
+        <StatCard label="Lịch trong ngày" value={todayRes.count ?? 0} />
         <StatCard label="Đang chờ" value={pendingRes.count ?? 0} />
         <StatCard label="Đã xác nhận" value={confirmedRes.count ?? 0} />
       </div>
@@ -129,7 +171,7 @@ export default async function AppointmentsPage({
           return (
             <Link
               key={t.key}
-              href={tabHref(t.key)}
+              href={qs({ tab: t.key })}
               className={
                 active
                   ? "rounded-md bg-[#171717] px-3.5 py-1.5 text-sm font-medium text-white"
@@ -142,7 +184,12 @@ export default async function AppointmentsPage({
         })}
       </nav>
 
-      <AppointmentsList tab={tab} scope={scope} />
+      <AppointmentsList
+        tab={tab}
+        scope={scope}
+        dateKey={dateKey}
+        canManage={canManage}
+      />
     </div>
   );
 }

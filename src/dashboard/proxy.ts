@@ -4,6 +4,7 @@
 
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { ROLE_COOKIE, isValidRole, roleLanding } from "./lib/role-defs";
 
 const PUBLIC_PATHS = [
   "/login",
@@ -51,22 +52,21 @@ export async function proxy(request: NextRequest) {
   }
 
   if (user && pathname === "/login") {
-    // Role-aware landing: pull the linked staff row and pick the
-    // destination per the same rule as current-staff.ts → roleLanding().
-    // Doing it here (not on /home) means BS clicking "Trang chủ" later
-    // still gets to see /home rather than bouncing to /appointments.
-    const { data: staff } = await supabase
-      .from("staff")
-      .select("primary_department")
-      .eq("auth_user_id", user.id)
-      .maybeSingle();
-
-    const dept = staff?.primary_department;
-    let landing = "/home";
-    if (dept === "DOCTOR" || dept === "ULTRASOUND_DOCTOR") {
-      landing = "/appointments?scope=me";
-    } else if (dept === "CSKH") {
-      landing = "/tasks";
+    // Single-root-account model: the chosen role (cai_role cookie) wins.
+    // No cookie yet → fall back to the linked staff row's department.
+    // Neither → send to the role picker so the operator can choose.
+    const cookieRole = request.cookies.get(ROLE_COOKIE)?.value;
+    let landing = "/select-role";
+    if (isValidRole(cookieRole)) {
+      landing = roleLanding(cookieRole);
+    } else {
+      const { data: staff } = await supabase
+        .from("staff")
+        .select("primary_department")
+        .eq("auth_user_id", user.id)
+        .maybeSingle();
+      const dept = staff?.primary_department;
+      if (isValidRole(dept)) landing = roleLanding(dept);
     }
 
     const url = request.nextUrl.clone();

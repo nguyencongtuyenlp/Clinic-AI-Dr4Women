@@ -1,12 +1,15 @@
-// Server component: queries today's appointments for one tab.
+// Server component: queries one day's appointments for one tab.
 // appointment JOIN patient + staff (doctor, LEFT) + service_type.
 // SECURITY: national_id_number (CCCD) is NOT selected — D-identity gate.
-// PER-DOCTOR SCOPE: when scope === "me" and the caller is a doctor, the
-// query is narrowed to doctor_id = current staff.id ("Lịch của tôi").
+// PER-DOCTOR SCOPE: scope === "me" narrows to doctor_id = acting staff.id.
+// FRONT-DESK: when canManage, a "Thao tác" column renders confirm / cancel.
 
+import Link from "next/link";
 import StatusBadge from "../StatusBadge";
+import AppointmentActions from "./AppointmentActions";
 import { getSupabaseServer } from "../../../lib/supabase-server";
-import { getCurrentStaff, isDoctorRole } from "../../../lib/current-staff";
+import { getActiveContext } from "../../../lib/role";
+import { isDoctorRole } from "../../../lib/role-defs";
 
 type Tab = "pending" | "confirmed";
 type Scope = "all" | "me";
@@ -26,6 +29,7 @@ interface AppointmentRow {
   assigned_station: string | null;
   status: string;
   patient: {
+    clinic_patient_id: string;
     full_name: string;
     phone_primary: string | null;
     patient_code: string;
@@ -37,7 +41,7 @@ interface AppointmentRow {
 // Embedded resources aliased; doctor is a LEFT JOIN (doctor_id is nullable).
 const SELECT_COLUMNS = `
   id, queue_number, booking_channel, slot_start, slot_end, assigned_station, status,
-  patient:patient!clinic_patient_id ( full_name, phone_primary, patient_code ),
+  patient:patient!clinic_patient_id ( clinic_patient_id, full_name, phone_primary, patient_code ),
   doctor:staff!doctor_id ( full_name ),
   service:service_type!service_type_id ( name )
 `;
@@ -48,37 +52,44 @@ function fmtTime(ts: string): string {
   return d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
 }
 
+function dayWindow(dateKey: string): { start: string; end: string } {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const start = new Date(y, m - 1, d);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return { start: start.toISOString(), end: end.toISOString() };
+}
+
 const TH = "px-4 py-2.5 font-medium";
 const TD = "px-4 py-2.5";
 
 export default async function AppointmentsList({
   tab,
   scope = "all",
+  dateKey,
+  canManage = false,
 }: {
   tab: Tab;
   scope?: Scope;
+  dateKey: string;
+  canManage?: boolean;
 }) {
   const supabase = await getSupabaseServer();
-  const staff = await getCurrentStaff();
+  const { role, staff } = await getActiveContext();
 
-  // Default window: today (local day boundaries).
-  const now = new Date();
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const endOfDay = new Date(startOfDay);
-  endOfDay.setDate(endOfDay.getDate() + 1);
+  const { start, end } = dayWindow(dateKey);
 
-  // "me" scope only applies when the caller is a doctor with a staff row
-  // linked. Anyone else (CSKH, RECEPTION, unlinked) falls back to "all".
-  const meFilter = scope === "me" && isDoctorRole(staff);
+  // "me" scope only applies to a doctor role with an acting staff row.
+  const meFilter = scope === "me" && isDoctorRole(role);
 
   let query = supabase
     .from("appointment")
     .select(SELECT_COLUMNS)
     .in("status", STATUS_BY_TAB[tab])
-    .gte("slot_start", startOfDay.toISOString())
-    .lt("slot_start", endOfDay.toISOString())
+    .gte("slot_start", start)
+    .lt("slot_start", end)
     .order("slot_start", { ascending: true })
-    .limit(50);
+    .limit(100);
 
   if (meFilter && staff) {
     query = query.eq("doctor_id", staff.id);
@@ -88,7 +99,7 @@ export default async function AppointmentsList({
 
   const rows = (data as AppointmentRow[] | null) ?? [];
   const isPending = tab === "pending";
-  const colCount = 7;
+  const colCount = canManage ? 8 : 7;
 
   return (
     <div className="space-y-3">
@@ -120,6 +131,7 @@ export default async function AppointmentsList({
                 </>
               )}
               <th className={TH}>Trạng thái</th>
+              {canManage && <th className={TH}>Thao tác</th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-[#f4f4f5]">
@@ -132,7 +144,16 @@ export default async function AppointmentsList({
                   {a.queue_number ?? "—"}
                 </td>
                 <td className={`${TD} text-[#171717]`}>
-                  {a.patient?.full_name ?? "—"}
+                  {a.patient ? (
+                    <Link
+                      href={`/patients/${a.patient.clinic_patient_id}`}
+                      className="text-[#171717] hover:text-[#ec4899] hover:underline"
+                    >
+                      {a.patient.full_name}
+                    </Link>
+                  ) : (
+                    "—"
+                  )}
                   {a.patient?.patient_code && (
                     <span className="ml-2 font-mono text-xs text-[#888888]">
                       {a.patient.patient_code}
@@ -173,6 +194,11 @@ export default async function AppointmentsList({
                 <td className={TD}>
                   <StatusBadge status={a.status} />
                 </td>
+                {canManage && (
+                  <td className={TD}>
+                    <AppointmentActions id={a.id} status={a.status} />
+                  </td>
+                )}
               </tr>
             ))}
             {rows.length === 0 && (
@@ -181,7 +207,7 @@ export default async function AppointmentsList({
                   colSpan={colCount}
                   className="px-4 py-6 text-center text-[#888888]"
                 >
-                  Không có lịch hẹn hôm nay.
+                  Không có lịch hẹn cho ngày này.
                 </td>
               </tr>
             )}
